@@ -21,7 +21,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
 
-VERSION = "0.4.0"
+VERSION = "0.4.2"
 # Use the production service unless the caller explicitly supplies --base-url.
 DEFAULT_BASE_URL = "https://deepfin.vip"
 API_KEY_ENV = "DEEPFIN_KNOWLEDGE_API_KEY"
@@ -35,24 +35,17 @@ MAX_ERROR_BYTES = 64 * 1024
 STREAM_TOTAL_SECONDS = 540
 STREAM_IDLE_SECONDS = 45
 CITATION = re.compile(r"\[(\d{1,4})\]")
-# Anonymous calls keep no server conversation (`conversation_id == "guest"`), so
-# follow-up context is stored locally and sent as `history` (server keeps 20).
-STATE_DIR_ENV = "DEEPFIN_KNOWLEDGE_STATE_DIR"
-LOCAL_CONVERSATION = re.compile(r"local_[0-9a-f]{24}")
-LOCAL_HISTORY_MESSAGES = 20
-LOCAL_MESSAGE_CHARS = 20000
-LOCAL_RETENTION_SECONDS = 30 * 24 * 3600
 RESULT_STATUSES = {
     "completed", "needs_clarification", "blocked", "review_failed", "failed", "cancelled",
 }
 # Fixed client wording for the server's access error codes; server bodies are
 # never echoed. The backend decides whether a Key is required.
 ACCESS_MESSAGES = {
-    "AUTH_REQUIRED": f"DeepFin 已开启 Key 鉴权，请申请具有 qa:ask 权限的 API Key，并配置到宿主私密环境变量 {API_KEY_ENV}。",
-    "API_KEY_INVALID": "API Key 无效或已过期，请重新申请具有 qa:ask 权限的 Key。",
-    "INSUFFICIENT_SCOPE": "API Key 缺少 qa:ask 权限，请申请具有该权限的 Key。",
+    "AUTH_REQUIRED": f"此 DeepFin 实例要求 API Key。请联系实例管理员获取具有 qa:ask 权限的 Key，并配置到宿主私密环境变量 {API_KEY_ENV}。",
+    "API_KEY_INVALID": "本次发送的 API Key 无效或已过期，请联系实例管理员核对。",
+    "INSUFFICIENT_SCOPE": "本次发送的 API Key 缺少 qa:ask 权限，请联系实例管理员核对。",
     "ACCOUNT_DISABLED": "API Key 对应的账号不可用。",
-    "GUEST_LIMIT_REACHED": "今日免 Key 试用额度已用完，请申请具有 qa:ask 权限的 API Key。",
+    "GUEST_LIMIT_REACHED": "免 Key 调用额度已用完，请向实例管理员确认额度或授权方式。",
     "API_DISABLED": "DeepFin 问答接口已暂停，请稍后再试。",
 }
 APPLY_CODES = {"AUTH_REQUIRED", "API_KEY_INVALID", "INSUFFICIENT_SCOPE", "GUEST_LIMIT_REACHED"}
@@ -108,6 +101,9 @@ def prepare_payload(value: Any) -> dict[str, Any]:
         raise ClientError("INPUT", "question 必须是文本，attachments 必须是数组。")
     if not question.strip() and not attachments:
         raise ClientError("INPUT", "请输入问题或文本附件。")
+    conversation_id = payload.get("conversation_id")
+    if isinstance(conversation_id, str) and conversation_id.startswith("local_"):
+        raise ClientError("INPUT", "此版本由宿主提供匿名追问上下文。请去掉旧的 local_ 会话 ID，并通过 history 传入相关上文。")
     payload.setdefault("include_debug", False)
     if not payload.get("client_request_id"):
         payload["client_request_id"] = "kbskill_" + uuid.uuid4().hex
@@ -174,7 +170,13 @@ def apply_link(base_url: str, value: Any) -> str | None:
         parts, base = urlsplit(value), urlsplit(base_url)
     except ValueError:
         return None
-    if parts.scheme in {"https", "http"} and parts.username is None and parts.hostname == base.hostname:
+    try:
+        same_origin = (parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)) == (
+            base.scheme, base.hostname, base.port or (443 if base.scheme == "https" else 80)
+        )
+    except ValueError:
+        return None
+    if same_origin and parts.username is None:
         return value
     return None
 
@@ -190,7 +192,7 @@ def access_error(exc: HTTPError, base_url: str) -> tuple[str | None, str | None]
     if not isinstance(error, dict) or error.get("code") not in ACCESS_MESSAGES:
         return None, None
     code = error["code"]
-    link = apply_link(base_url, error.get("register_url") or error.get("login_url")) if code in APPLY_CODES else None
+    link = apply_link(base_url, error.get("apply_url")) if code in APPLY_CODES else None
     return code, link
 
 
@@ -234,7 +236,8 @@ def ask(base_url: str, api_key: str | None, payload: dict[str, Any], *, stream: 
         reason, link = access_error(exc, base_url) if status in {401, 403, 429, 503} else (None, None)
         exc.close()
         messages = {
-            401: "需要有效的 API Key。", 403: "账号不可用或缺少 qa:ask 权限。",
+            401: "服务返回身份验证错误，请核对实例地址和服务端返回的鉴权策略。",
+            403: "服务拒绝访问，请核对实例地址和授权配置。",
             404: "接口地址或会话 ID 无效。", 400: "请求内容不符合业务要求。",
             422: "请求字段不符合 API 契约。", 409: "请求编号正在处理中。",
             429: "请求频率超限，请稍后再试。", 503: "问答服务繁忙，请稍后再试。",
@@ -357,7 +360,9 @@ def save_answer(directory: Path, markdown: str) -> str:
 
 def display_result(result: dict[str, Any], output_dir: Path | None) -> dict[str, Any]:
     status = result["status"]
-    receipt = {"status": status, "conversation_id": result["conversation_id"]}
+    receipt = {"status": status}
+    if result["conversation_id"] != "guest":
+        receipt["conversation_id"] = result["conversation_id"]
     if status == "review_failed" or result["review"]["result"] == "fail":
         return {**receipt, "status": "review_failed", "answer": "本次回答未通过 DeepFin 审核。"}
     if status != "completed":
@@ -372,56 +377,6 @@ def display_result(result: dict[str, Any], output_dir: Path | None) -> dict[str,
             **receipt, "status": "client_failed", "answer": "DeepFin 已返回答复，本机结果文件保存失败。",
             "error": {"code": "OUTPUT", "retryable": False},
         }
-
-
-def state_dir() -> Path:
-    configured = os.environ.get(STATE_DIR_ENV)
-    return Path(configured) if configured else Path.home() / ".deepfin-knowledge-qa" / "conversations"
-
-
-def load_local_conversation(payload: dict[str, Any]) -> str | None:
-    """Swap a local conversation ID for the stored context sent as `history`."""
-    conversation_id = payload.get("conversation_id")
-    if not isinstance(conversation_id, str) or not conversation_id.startswith("local_"):
-        return None
-    if not LOCAL_CONVERSATION.fullmatch(conversation_id):
-        raise ClientError("INPUT", "本地会话 ID 格式无效。")
-    try:
-        stored = json.loads((state_dir() / f"{conversation_id}.json").read_text(encoding="utf-8"))
-        history = stored["history"]
-        if not isinstance(history, list):
-            raise ValueError
-    except (OSError, ValueError, KeyError, TypeError):
-        raise ClientError("INPUT", "本地会话不存在或已失效，请不带 --conversation-id 重新提问。") from None
-    payload.pop("conversation_id")
-    payload["history"] = history[-LOCAL_HISTORY_MESSAGES:]
-    return conversation_id
-
-
-def save_local_conversation(conversation_id: str | None, payload: dict[str, Any],
-                            result: dict[str, Any]) -> str:
-    """Keep anonymous context on this machine; the server stores none for it."""
-    conversation_id = conversation_id or "local_" + uuid.uuid4().hex[:24]
-    history = list(payload.get("history") or [])
-    question = payload.get("question")
-    if result["status"] in {"completed", "needs_clarification"} and isinstance(question, str) and question.strip():
-        history += [{"role": "user", "content": question[:LOCAL_MESSAGE_CHARS]},
-                    {"role": "assistant", "content": result["answer"][:LOCAL_MESSAGE_CHARS]}]
-    directory = state_dir()
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    expired = time.time() - LOCAL_RETENTION_SECONDS
-    for old in directory.glob("local_*.json"):
-        try:
-            if old.stat().st_mtime < expired:
-                old.unlink()
-        except OSError:
-            pass
-    target = directory / f"{conversation_id}.json"
-    with NamedTemporaryFile("w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False) as handle:
-        json.dump({"history": history[-LOCAL_HISTORY_MESSAGES:]}, handle, ensure_ascii=False)
-    os.chmod(handle.name, 0o600)
-    os.replace(handle.name, target)
-    return conversation_id
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -449,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         api_key = os.environ.get(API_KEY_ENV, "")
         if args.check_config:
             # A Key is optional: the backend says when one is required.
-            print(json.dumps({"base_url": base_url, "endpoint": base_url + QA_PATH,
+            print(json.dumps({"base_url": base_url, "endpoint": base_url + QA_PATH + ("/stream" if args.stream else ""),
                               "api_key_configured": bool(api_key)}, ensure_ascii=False, indent=2))
             return 0
         if args.request_file:
@@ -464,17 +419,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload["knowledge_category"] = args.category
         else:
             raise ClientError("INPUT", "请指定 --question 或 --request-file。")
-        if not isinstance(payload, dict):
-            raise ClientError("INPUT", "请求文件必须是 JSON 对象。")
-        local_id = load_local_conversation(payload)
         result = ask(base_url, api_key, payload, stream=args.stream, timeout=args.timeout,
                      total_timeout=STREAM_TOTAL_SECONDS if args.stream else None)
-        if result["conversation_id"] == "guest":
-            try:
-                result = {**result, "conversation_id": save_local_conversation(local_id, payload, result)}
-            except OSError:
-                # The answer itself is valid; only follow-up context is lost.
-                result = {**result, "conversation_id": local_id or "guest"}
         if args.output_dir is not None or args.inline:
             receipt = display_result(result, args.output_dir)
             print(json.dumps(receipt, ensure_ascii=False, separators=(",", ":")))
